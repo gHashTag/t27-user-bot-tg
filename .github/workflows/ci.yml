@@ -1,0 +1,46 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  checks:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: python syntax
+        run: python -m py_compile runner/ub_runner.py
+
+      - name: scenarios.json is valid
+        run: python -c 'import json; json.load(open("runner/scenarios.json"))'
+
+      - name: loop state is valid
+        run: python -c 'import json; json.load(open("loop/state.json"))'
+
+      - name: no session or env files tracked
+        run: |
+          if git ls-files | grep -Eq '\.session$|^\.env$|/\.env$'; then
+            echo "session or .env file is tracked"; exit 1
+          fi
+
+      - name: regression check (no live creds)
+        run: bash loop/regression-check.sh
+
+  secrets:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: gitleaks
+        uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

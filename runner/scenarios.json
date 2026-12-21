@@ -1,0 +1,44 @@
+{
+  "version": 1,
+  "scenarios": [
+    {
+      "id": "start-t27ai-bot",
+      "name": "/start для @t27ai_bot",
+      "bot": "@t27ai_bot",
+      "transport": "mtproto",
+      "send": "/start",
+      "expect": "привет",
+      "timeout_ms": 30000,
+      "test_only": true,
+      "cancel_after": false,
+      "no_real_payments": true,
+      "check_logs": false
+    },
+    {
+      "id": "start-hermes-bot",
+      "name": "/start для @hermes_agent_t27_bot",
+      "bot": "@hermes_agent_t27_bot",
+      "transport": "mtproto",
+      "send": "/start",
+      "expect": "привет",
+      "timeout_ms": 30000,
+      "test_only": true,
+      "cancel_after": false,
+      "no_real_payments": true,
+      "check_logs": false
+    },
+    {
+      "id": "book-goodtimeagency",
+      "name": "живая бронь через @GoodTimeAgency_bot",
+      "bot": "@GoodTimeAgency_bot",
+      "transport": "telegram-web",
+      "send": "",
+      "expect": "подтвержден",
+      "timeout_ms": 60000,
+      "test_only": true,
+      "cancel_after": true,
+      "no_real_payments": true,
+      "check_logs": true
+    }
+  ]
+}
