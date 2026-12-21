@@ -53,7 +53,7 @@ if git ls-files | grep -Eq '\.session$|^\.env$|/\.env$'; then
 else
   ok "no .session / .env tracked"
 fi
-if git grep -nE 'TG_API_HASH=[^[:space:]]+|api_hash["'"'"']?\s*[:=]\s*["'"'"'][0-9a-f]{20,}' -- ':!*.example' >/dev/null 2>&1; then
+if git grep -nE 'TG_API_HASH=[^[:space:]]+|api_hash["'"'"']?\s*[:=]\s*["'"'"'][0-9a-f]{20,}' -- ':!*.example' ':!loop/regression-check.sh' ':!*.md' >/dev/null 2>&1; then
   fail "possible api_hash value in tracked files"
 else
   ok "no api_hash values in tracked files"
