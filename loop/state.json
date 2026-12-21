@@ -1,9 +1,9 @@
 {
   "version": 1,
-  "last_cycle": "2026-12-21T06:15Z",
+  "last_cycle": "2026-12-21T06:20Z",
   "last_cycle_epoch": 0,
-  "cycles": 1,
-  "last_verdict": "FOUNDATION",
+  "cycles": 2,
+  "last_verdict": "MERGED",
   "open_issues": [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
   "milestones": {
     "M1": "in_progress",
@@ -13,5 +13,5 @@
     "M5": "pending"
   },
   "next_goal": "Run the first live /start scenario against @t27ai_bot from the VPS test account and capture evidence.",
-  "notes": "Telethon runner is ready; needs TG_API_ID/TG_API_HASH/TG_SESSION on the VPS and a one-time interactive login."
+  "notes": "Telethon runner, loop infra, systemd units, CI and tri CLI landed in main (PR #16). Waiting for a one-time interactive login on the VPS to produce the first live evidence."
 }

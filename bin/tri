@@ -1,0 +1,94 @@
+#!/usr/bin/env bash
+# tri -- small CLI for the t27-user-bot-tg workspace.
+# Keeps the loop fast: status, run, last, regress, report.
+# Install: ln -sf "$(pwd)/bin/tri" ~/.local/bin/tri
+set -u
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+cd "$ROOT"
+
+usage() {
+  cat <<'EOF'
+tri -- t27-user-bot-tg CLI
+
+  tri ub status            состояние цикла и юзербота
+  tri ub list              список сценариев
+  tri ub run <scenario>    запустить один сценарий
+  tri ub runall            запустить все сценарии
+  tri ub last [N]          последние N прогонов (по умолчанию 5)
+  tri ub regress           регресс-чек (без сети)
+  tri ub report            последний отчёт цикла
+  tri ub schedule on|off   включить/выключить systemd-таймер (на VPS)
+  tri ub pause|resume      пауза/возврат юзербота (флаг в loop/)
+EOF
+}
+
+need_python() {
+  command -v python3 >/dev/null 2>&1 || { echo "python3 not found" >&2; exit 2; }
+}
+
+cmd="${1:-}"; sub="${2:-}"; arg="${3:-}"
+
+case "$cmd:$sub" in
+  ub:status)
+    echo "== loop/state.json =="
+    python3 - <<'PY'
+import json
+s=json.load(open("loop/state.json"))
+print(f"cycles={s.get('cycles')} last={s.get('last_cycle')} verdict={s.get('last_verdict')}")
+print(f"next_goal={s.get('next_goal')}")
+print("milestones:", ", ".join(f"{k}={v}" for k,v in s.get("milestones",{}).items()))
+PY
+    echo "== paused flag =="
+    [ -f loop/PAUSED ] && echo "PAUSED" || echo "running"
+    echo "== scenarios =="
+    python3 runner/ub_runner.py --list 2>/dev/null || echo "(runner needs telethon)"
+    ;;
+  ub:list)
+    python3 runner/ub_runner.py --list
+    ;;
+  ub:run)
+    need_python
+    [ -n "$arg" ] || { echo "usage: tri ub run <scenario>" >&2; exit 2; }
+    [ -f loop/PAUSED ] && { echo "userbot is PAUSED (loop/PAUSED); run tri ub resume" >&2; exit 3; }
+    python3 runner/ub_runner.py --scenario "$arg"
+    ;;
+  ub:runall)
+    need_python
+    [ -f loop/PAUSED ] && { echo "userbot is PAUSED (loop/PAUSED); run tri ub resume" >&2; exit 3; }
+    python3 runner/ub_runner.py --all
+    ;;
+  ub:last)
+    n="${arg:-5}"
+    ls -1t evidence/*.json 2>/dev/null | head -n "$n" | while read -r f; do
+      python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(f"{d.get(\"at\")}  {d.get(\"scenario\"):24}  {d.get(\"verdict\"):7}  {d.get(\"elapsed_ms\")}ms  {d.get(\"error\",\"\")}")' "$f"
+    done
+    ;;
+  ub:regress)
+    bash loop/regression-check.sh
+    ;;
+  ub:report)
+    tail -60 loop/LOOP_REPORT.md
+    ;;
+  ub:schedule)
+    case "$arg" in
+      on)  echo "On the VPS: sudo systemctl enable --now hermes-ub.timer" ;;
+      off) echo "On the VPS: sudo systemctl disable --now hermes-ub.timer" ;;
+      *)   echo "usage: tri ub schedule on|off" >&2; exit 2 ;;
+    esac
+    ;;
+  ub:pause)
+    touch loop/PAUSED
+    echo "paused: loop/PAUSED created"
+    ;;
+  ub:resume)
+    rm -f loop/PAUSED
+    echo "resumed: loop/PAUSED removed"
+    ;;
+  ""|help|--help|-h)
+    usage
+    ;;
+  *)
+    usage
+    exit 2
+    ;;
+esac
