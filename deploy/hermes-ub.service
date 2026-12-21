@@ -1,0 +1,21 @@
+[Unit]
+Description=UserBot Dispatcher cycle (regression + live /start scenarios)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=hermes-bot
+Group=hermes-bot
+WorkingDirectory=/opt/t27-user-bot-tg
+EnvironmentFile=/etc/hermes/ub.env
+ExecStart=/usr/bin/bash /opt/t27-user-bot-tg/loop/loop-run.sh
+TimeoutStartSec=600
+Nice=10
+
+# Fail closed: no privilege escalation, no writable home
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ReadWritePaths=/opt/t27-user-bot-tg/evidence /var/lib/hermes-bot
+ProtectHome=yes
