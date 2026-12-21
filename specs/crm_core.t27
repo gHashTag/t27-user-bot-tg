@@ -1,0 +1,295 @@
+// SPDX-License-Identifier: Apache-2.0
+// crm_core.t27 — единый контракт CRM-ядра и безопасности рассылок
+// (единственный источник логики; Python-файлы в crm/ — тонкий адаптер SQLite I/O).
+//
+// Источники (сверенные с /root/house_bot/ на t27-vps, 2026-12-21):
+//   - crm_api.py: дедупликация persons (phone_e164 -> tg_chat_id -> email ->
+//     username_only => merge_candidate без авто-слияния), роли, стадии сделок,
+//     жизненный цикл inquiries (закрытые не перезаписываются).
+//   - crm_migrate.py: маппинг категорий контактов в роли и стадий brain.db.
+//   - outreach_safety.py: лимиты 25/день, пачки по 8, пауза 900 с, деградация
+//     при 2 флуд-блоках до 15, полный стоп при 3 за 7 дней, PeerFlood -> 48 ч,
+//     тихие часы Bangkok, 72 ч cooldown на аудиторию.
+//
+// ; phi^2 + 1/phi^2 = 3 | TRINITY
+
+module CrmCore;
+
+// ========================================================================
+// 1. КОНСТАНТЫ И ЛИМИТЫ (не ослаблять без GO владельца)
+// ========================================================================
+
+pub const KIND : str = "crm";
+pub const ID : str = "crm-core";
+pub const VERSION : u8 = 1;
+
+pub const MIN_PHONE_DIGITS : u32 = 8;
+pub const TZ_OFFSET_BKK_HOURS : u8 = 7;
+
+// outreach_safety.py
+pub const DEFAULT_MAX_PER_DAY : u32 = 25;
+pub const DEFAULT_BATCH_SIZE : u32 = 8;
+pub const DEFAULT_BATCH_PAUSE_S : u32 = 900;
+pub const FLOOD_WINDOW_DAYS : u32 = 7;
+pub const DEGRADE_AT_COUNT : u32 = 2;
+pub const DEGRADE_TO_LIMIT : u32 = 15;
+pub const STOP_AT_COUNT : u32 = 3;
+pub const PEERFLOOD_PAUSE_HOURS : u32 = 48;
+pub const MIN_HOURS_BETWEEN_RUNS : u32 = 72;
+
+// тихие часы Bangkok по умолчанию (22:00 - 08:00)
+pub const DEFAULT_QUIET_START_H : u32 = 22;
+pub const DEFAULT_QUIET_END_H : u32 = 8;
+
+// ========================================================================
+// 2. ТИПЫ И ПЕРЕЧИСЛЕНИЯ
+// ========================================================================
+
+pub enum PersonRole {
+    NONE,
+    CLIENT,
+    PARTNER,
+    STAFF,
+}
+
+pub enum DealStage {
+    NEW,
+    QUALIFIED,
+    VIEWING,
+    OFFER,
+    WON,
+    LOST,
+}
+
+pub enum TouchDirection {
+    IN,
+    OUT,
+}
+
+pub enum DedupMatch {
+    PHONE,
+    TG_CHAT_ID,
+    EMAIL,
+    USERNAME_MERGE_CANDIDATE,
+    NEW_PERSON,
+}
+
+pub enum OutreachDecision {
+    ALLOW,
+    BLOCK_STOP_FLAG,
+    BLOCK_PEERFLOOD_PAUSE,
+    BLOCK_QUIET_HOURS,
+    BLOCK_AUDIENCE_COOLDOWN,
+    BLOCK_DAILY_LIMIT,
+}
+
+pub enum FloodAction {
+    NONE,
+    DEGRADE_LIMIT,
+    AUTO_STOP,
+}
+
+// ========================================================================
+// 3. НОРМАЛИЗАЦИЯ И ДЕДУПЛИКАЦИЯ PERSONS (crm_api.py)
+// ========================================================================
+
+pub fn phone_digits_valid(digit_count: u32) -> bool {
+    return digit_count >= MIN_PHONE_DIGITS;
+}
+
+// Приоритет: phone -> tg_chat_id -> email -> username_only (только merge_candidate!)
+pub fn dedup_decision(
+    match_phone: bool,
+    match_chat_id: bool,
+    match_email: bool,
+    match_username: bool,
+) -> DedupMatch {
+    if (match_phone) { return DedupMatch.PHONE; }
+    if (match_chat_id) { return DedupMatch.TG_CHAT_ID; }
+    if (match_email) { return DedupMatch.EMAIL; }
+    if (match_username) { return DedupMatch.USERNAME_MERGE_CANDIDATE; }
+    return DedupMatch.NEW_PERSON;
+}
+
+// Авто-слияние запрещено при совпадении только по username.
+pub fn may_auto_merge(decision: DedupMatch) -> bool {
+    if (decision == DedupMatch.PHONE) { return true; }
+    if (decision == DedupMatch.TG_CHAT_ID) { return true; }
+    if (decision == DedupMatch.EMAIL) { return true; }
+    return false;
+}
+
+pub fn creates_merge_candidate(decision: DedupMatch) -> bool {
+    return decision == DedupMatch.USERNAME_MERGE_CANDIDATE;
+}
+
+// ========================================================================
+// 4. ЖИЗНЕННЫЙ ЦИКЛ INQUIRIES И КАТЕГОРИИ МИГРАЦИИ
+// ========================================================================
+
+// Открытая заявка обновляется на месте; закрытая сохраняет историю (создаётся новая).
+pub fn inquiry_updates_existing(has_open_inquiry: bool) -> bool {
+    return has_open_inquiry;
+}
+
+pub fn role_from_category(is_partner_cat: bool, is_client_cat: bool) -> PersonRole {
+    if (is_partner_cat) { return PersonRole.PARTNER; }
+    if (is_client_cat) { return PersonRole.CLIENT; }
+    return PersonRole.NONE;
+}
+
+// Маппинг стадий brain.db -> crm.db (crm_migrate.py)
+// 0=cold, 1=qualifying, 2=viewing, 3=offer, 4=won, 5=lost
+pub fn map_brain_stage(brain_code: u8) -> DealStage {
+    if (brain_code == 1) { return DealStage.QUALIFIED; }
+    if (brain_code == 2) { return DealStage.VIEWING; }
+    if (brain_code == 3) { return DealStage.OFFER; }
+    if (brain_code == 4) { return DealStage.WON; }
+    if (brain_code == 5) { return DealStage.LOST; }
+    return DealStage.NEW;
+}
+
+// ========================================================================
+// 5. ПРАВИЛА БЕЗОПАСНОСТИ ИСХОДЯЩИХ (outreach_safety.py)
+// ========================================================================
+
+pub fn is_quiet_hours(hour: u32, quiet_start: u32, quiet_end: u32) -> bool {
+    if (quiet_start > quiet_end) {
+        return hour >= quiet_start or hour < quiet_end;
+    }
+    return hour >= quiet_start and hour < quiet_end;
+}
+
+pub fn effective_daily_limit(max_per_day: u32, stored_limit: u32) -> u32 {
+    if (stored_limit < max_per_day) {
+        return stored_limit;
+    }
+    return max_per_day;
+}
+
+// Приоритет проверок строго как в outreach_safety.preflight():
+// stop_flag -> pause_until -> quiet_hours -> audience_cooldown -> daily_limit
+pub fn outreach_preflight(
+    stopped: bool,
+    paused: bool,
+    quiet: bool,
+    cooldown_active: bool,
+    already_sent: u32,
+    eff_limit: u32,
+) -> OutreachDecision {
+    if (stopped) { return OutreachDecision.BLOCK_STOP_FLAG; }
+    if (paused) { return OutreachDecision.BLOCK_PEERFLOOD_PAUSE; }
+    if (quiet) { return OutreachDecision.BLOCK_QUIET_HOURS; }
+    if (cooldown_active) { return OutreachDecision.BLOCK_AUDIENCE_COOLDOWN; }
+    if (already_sent >= eff_limit) { return OutreachDecision.BLOCK_DAILY_LIMIT; }
+    return OutreachDecision.ALLOW;
+}
+
+pub fn cooldown_is_active(has_prev_run: bool, hours_since: u32, min_hours: u32) -> bool {
+    if (!has_prev_run) { return false; }
+    return hours_since < min_hours;
+}
+
+pub fn flood_action(count_7d: u32) -> FloodAction {
+    if (count_7d >= STOP_AT_COUNT) { return FloodAction.AUTO_STOP; }
+    if (count_7d >= DEGRADE_AT_COUNT) { return FloodAction.DEGRADE_LIMIT; }
+    return FloodAction.NONE;
+}
+
+pub fn needs_peerflood_pause(is_peerflood: bool) -> bool {
+    return is_peerflood;
+}
+
+pub fn batch_pause_needed(batch_count: u32) -> bool {
+    return batch_count >= DEFAULT_BATCH_SIZE;
+}
+
+// ========================================================================
+// 6. ТЕСТЫ (0 vacuous passes)
+// ========================================================================
+
+test safety_constants_not_weakened {
+    assert effective_daily_limit(DEFAULT_MAX_PER_DAY, DEFAULT_MAX_PER_DAY) == 25;
+    assert DEFAULT_BATCH_SIZE == 8;
+    assert DEFAULT_BATCH_PAUSE_S == 900;
+    assert FLOOD_WINDOW_DAYS == 7;
+    assert DEGRADE_AT_COUNT == 2;
+    assert DEGRADE_TO_LIMIT == 15;
+    assert STOP_AT_COUNT == 3;
+    assert PEERFLOOD_PAUSE_HOURS == 48;
+    assert MIN_HOURS_BETWEEN_RUNS == 72;
+}
+
+test phone_validation {
+    assert phone_digits_valid(7) == false;
+    assert phone_digits_valid(MIN_PHONE_DIGITS) == true;
+    assert phone_digits_valid(11) == true;
+}
+
+test dedup_priority_and_no_username_automerge {
+    assert dedup_decision(true, true, true, true) == DedupMatch.PHONE;
+    assert dedup_decision(false, true, true, true) == DedupMatch.TG_CHAT_ID;
+    assert dedup_decision(false, false, true, true) == DedupMatch.EMAIL;
+    assert dedup_decision(false, false, false, true) == DedupMatch.USERNAME_MERGE_CANDIDATE;
+    assert dedup_decision(false, false, false, false) == DedupMatch.NEW_PERSON;
+    assert may_auto_merge(DedupMatch.PHONE) == true;
+    assert may_auto_merge(DedupMatch.TG_CHAT_ID) == true;
+    assert may_auto_merge(DedupMatch.EMAIL) == true;
+    assert may_auto_merge(DedupMatch.USERNAME_MERGE_CANDIDATE) == false;
+    assert creates_merge_candidate(DedupMatch.USERNAME_MERGE_CANDIDATE) == true;
+    assert creates_merge_candidate(DedupMatch.PHONE) == false;
+}
+
+test inquiry_and_migration_mapping {
+    assert inquiry_updates_existing(true) == true;
+    assert inquiry_updates_existing(false) == false;
+    assert role_from_category(true, false) == PersonRole.PARTNER;
+    assert role_from_category(false, true) == PersonRole.CLIENT;
+    assert role_from_category(false, false) == PersonRole.NONE;
+    assert map_brain_stage(0) == DealStage.NEW;
+    assert map_brain_stage(1) == DealStage.QUALIFIED;
+    assert map_brain_stage(2) == DealStage.VIEWING;
+    assert map_brain_stage(3) == DealStage.OFFER;
+    assert map_brain_stage(4) == DealStage.WON;
+    assert map_brain_stage(5) == DealStage.LOST;
+    assert map_brain_stage(99) == DealStage.NEW;
+}
+
+test quiet_hours_wrap_and_same_day {
+    assert is_quiet_hours(23, DEFAULT_QUIET_START_H, DEFAULT_QUIET_END_H) == true;
+    assert is_quiet_hours(2, DEFAULT_QUIET_START_H, DEFAULT_QUIET_END_H) == true;
+    assert is_quiet_hours(8, DEFAULT_QUIET_START_H, DEFAULT_QUIET_END_H) == false;
+    assert is_quiet_hours(12, DEFAULT_QUIET_START_H, DEFAULT_QUIET_END_H) == false;
+    assert is_quiet_hours(3, 1, 5) == true;
+    assert is_quiet_hours(6, 1, 5) == false;
+}
+
+test effective_limit_takes_min {
+    assert effective_daily_limit(25, 15) == 15;
+    assert effective_daily_limit(25, 40) == 25;
+    assert effective_daily_limit(10, 15) == 10;
+}
+
+test preflight_priority_order {
+    assert outreach_preflight(true, true, true, true, 30, 25) == OutreachDecision.BLOCK_STOP_FLAG;
+    assert outreach_preflight(false, true, true, true, 30, 25) == OutreachDecision.BLOCK_PEERFLOOD_PAUSE;
+    assert outreach_preflight(false, false, true, true, 30, 25) == OutreachDecision.BLOCK_QUIET_HOURS;
+    assert outreach_preflight(false, false, false, true, 30, 25) == OutreachDecision.BLOCK_AUDIENCE_COOLDOWN;
+    assert outreach_preflight(false, false, false, false, 25, 25) == OutreachDecision.BLOCK_DAILY_LIMIT;
+    assert outreach_preflight(false, false, false, false, 24, 25) == OutreachDecision.ALLOW;
+}
+
+test cooldown_and_flood_escalation {
+    assert cooldown_is_active(false, 0, MIN_HOURS_BETWEEN_RUNS) == false;
+    assert cooldown_is_active(true, 10, MIN_HOURS_BETWEEN_RUNS) == true;
+    assert cooldown_is_active(true, 72, MIN_HOURS_BETWEEN_RUNS) == false;
+    assert flood_action(1) == FloodAction.NONE;
+    assert flood_action(DEGRADE_AT_COUNT) == FloodAction.DEGRADE_LIMIT;
+    assert flood_action(STOP_AT_COUNT) == FloodAction.AUTO_STOP;
+    assert needs_peerflood_pause(true) == true;
+    assert needs_peerflood_pause(false) == false;
+    assert batch_pause_needed(7) == false;
+    assert batch_pause_needed(DEFAULT_BATCH_SIZE) == true;
+}
+
+// phi^2 + 1/phi^2 = 3 | TRINITY
