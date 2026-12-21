@@ -1,33 +1,44 @@
 #!/usr/bin/env python3
 """ub_runner.py -- userbot dispatcher for live-path bot testing.
 
-Reads scenarios (JSON), drives the bot under test as a real Telegram user
-(MTProto via Telethon), asserts on replies, measures time, writes evidence.
+Reads scenarios (JSON), validates them against an explicit target allowlist,
+produces a deterministic plan (--plan, default fail-closed mode), and only
+connects to Telegram when explicitly invoked with --apply. Every outgoing
+action is appended to evidence/outgoing-audit.jsonl.
 
 Safety:
   - separate test account only (TEST_ACCOUNT_REQUIRED)
-  - own bots and test data only (OWN_BOTS_ONLY)
+  - own bots and test data only (OWN_BOTS_ONLY, explicit allowlist)
+  - two-step confirmation: --plan -> --apply [--confirm-plan <id>]
+  - append-only outgoing audit log (no secrets recorded)
   - calm pace: <= MAX_MSGS_PER_MIN messages per minute
-  - honour FLOOD_WAIT, never bypass
+  - honour FLOOD_WAIT (sleep up to FLOOD_WAIT_CAP_S), never bypass
   - no broadcasts
 
 Secrets come from the environment (EnvironmentFile, mode 600):
   TG_API_ID, TG_API_HASH, TG_SESSION, TG_PHONE (optional)
 
+Optional guard configuration:
+  UB_ALLOWED_TARGETS  comma-separated @username or numeric chat IDs (no '*')
+  TG_TEST_MODE=1      marks run as targeting Telegram test server
+
 Usage:
-  python ub_runner.py --scenario start-t27ai-bot
-  python ub_runner.py --all
   python ub_runner.py --list
+  python ub_runner.py --scenario start-t27ai-bot --plan
+  python ub_runner.py --scenario start-t27ai-bot --apply --confirm-plan <id>
+  python ub_runner.py --all --apply
 """
 from __future__ import annotations
 
 import argparse
 import asyncio
+import hashlib
 import json
 import os
+import re
 import sys
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -44,9 +55,18 @@ except ImportError:  # pragma: no cover - exercised only without deps
 ROOT = Path(__file__).resolve().parent
 SCENARIOS_PATH = ROOT / "scenarios.json"
 EVIDENCE_DIR = ROOT.parent / "evidence"
+AUDIT_LOG_PATH = EVIDENCE_DIR / "outgoing-audit.jsonl"
 
 MAX_MSGS_PER_MIN = 10
 PACING_WINDOW_S = 60.0
+FLOOD_WAIT_CAP_S = 120
+
+DEFAULT_ALLOWED_TARGETS = frozenset({
+    "@t27ai_bot",
+    "@hermes_agent_t27_bot",
+    "@goodtimeagency_bot",
+})
+_TARGET_RE = re.compile(r"^(@[a-z0-9_]{3,64}|-?[0-9]+)$")
 
 
 @dataclass
@@ -91,6 +111,104 @@ def now_utc() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+def is_test_mode() -> bool:
+    return os.environ.get("TG_TEST_MODE", "").strip() == "1"
+
+
+def normalize_target(target: str) -> str:
+    return target.strip().lower()
+
+
+def load_allowlist(env_value: str | None = None) -> frozenset[str]:
+    """Return normalized allowlist of permitted targets (fail-closed)."""
+    raw = os.environ.get("UB_ALLOWED_TARGETS") if env_value is None else env_value
+    if raw is None or not raw.strip():
+        return DEFAULT_ALLOWED_TARGETS
+    targets: set[str] = set()
+    for part in raw.split(","):
+        tok = normalize_target(part)
+        if not tok:
+            continue
+        if "*" in tok:
+            raise ValueError("wildcard '*' is forbidden in UB_ALLOWED_TARGETS")
+        if not _TARGET_RE.match(tok):
+            raise ValueError(f"invalid target in UB_ALLOWED_TARGETS: {part!r}")
+        targets.add(tok)
+    if not targets:
+        raise ValueError("UB_ALLOWED_TARGETS resolved to empty set")
+    return frozenset(targets)
+
+
+def is_target_allowed(target: str, allowlist: frozenset[str]) -> bool:
+    return normalize_target(target) in allowlist
+
+
+def msg_sha256(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
+
+
+def build_plan(
+    selected: list[Scenario],
+    allowlist: frozenset[str],
+    test_mode: bool = False,
+) -> dict[str, Any]:
+    items: list[dict[str, Any]] = []
+    has_blocked = False
+    for sc in selected:
+        allowed = is_target_allowed(sc.bot, allowlist)
+        if not sc.test_only or not allowed:
+            status = "BLOCKED"
+            has_blocked = True
+            reason = (
+                "scenario is not marked test-only"
+                if not sc.test_only
+                else f"target {sc.bot} is not in allowlist"
+            )
+        elif sc.transport != "mtproto":
+            status = "SKIP"
+            reason = f"transport {sc.transport} is not handled by this runner yet"
+        else:
+            status = "READY"
+            reason = ""
+        items.append({
+            "scenario": sc.id,
+            "target": sc.bot,
+            "transport": sc.transport,
+            "send_sha256": msg_sha256(sc.send),
+            "send_len": len(sc.send),
+            "expect": sc.expect,
+            "timeout_ms": sc.timeout_ms,
+            "allowlisted": allowed,
+            "test_only": sc.test_only,
+            "status": status,
+            "reason": reason,
+        })
+    canonical = json.dumps(
+        {"test_mode": test_mode, "items": items},
+        sort_keys=True,
+        ensure_ascii=False,
+    )
+    plan_id = hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:16]
+    return {
+        "mode": "plan",
+        "plan_id": plan_id,
+        "test_mode": test_mode,
+        "allowlist": sorted(allowlist),
+        "has_blocked": has_blocked,
+        "items": items,
+        "at": now_utc(),
+    }
+
+
+def append_audit(entry: dict[str, Any], path: Path | None = None) -> str:
+    target = AUDIT_LOG_PATH if path is None else path
+    target.parent.mkdir(parents=True, exist_ok=True)
+    record = {"at": now_utc(), **entry}
+    with target.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps(record, ensure_ascii=False) + "\n")
+    return str(target)
+
+
 class Pacer:
     """Token-bucket-ish pacer: no more than MAX_MSGS_PER_MIN per minute."""
 
@@ -126,21 +244,85 @@ def make_client() -> TelegramClient:
     return TelegramClient(session, int(api_id), api_hash)
 
 
-async def run_scenario(client: TelegramClient, sc: Scenario, pacer: Pacer) -> StepResult:
+async def run_scenario(
+    client: TelegramClient,
+    sc: Scenario,
+    pacer: Pacer,
+    allowlist: frozenset[str] = DEFAULT_ALLOWED_TARGETS,
+    plan_id: str = "",
+    audit_path: Path | None = None,
+    test_mode: bool = False,
+) -> StepResult:
     if sc.transport != "mtproto":
-        return StepResult(
+        result = StepResult(
             scenario_id=sc.id, sent=False, answered=False, expected_found=False,
             within_timeout=False, elapsed_ms=0, verdict="SKIP",
             error=f"transport {sc.transport} is not handled by this runner yet",
         )
+        append_audit({
+            "action": "skip",
+            "plan_id": plan_id,
+            "scenario": sc.id,
+            "target": sc.bot,
+            "transport": sc.transport,
+            "msg_sha256": msg_sha256(sc.send),
+            "test_mode": test_mode,
+            "verdict": result.verdict,
+            "error": result.error,
+        }, path=audit_path)
+        return result
+
     if not sc.test_only:
-        return StepResult(
+        result = StepResult(
             scenario_id=sc.id, sent=False, answered=False, expected_found=False,
             within_timeout=False, elapsed_ms=0, verdict="BLOCKED",
             error="scenario is not marked test-only; refusing to run",
         )
+        append_audit({
+            "action": "blocked",
+            "plan_id": plan_id,
+            "scenario": sc.id,
+            "target": sc.bot,
+            "transport": sc.transport,
+            "msg_sha256": msg_sha256(sc.send),
+            "test_mode": test_mode,
+            "verdict": result.verdict,
+            "error": result.error,
+        }, path=audit_path)
+        return result
+
+    if not is_target_allowed(sc.bot, allowlist):
+        result = StepResult(
+            scenario_id=sc.id, sent=False, answered=False, expected_found=False,
+            within_timeout=False, elapsed_ms=0, verdict="BLOCKED",
+            error=f"target {sc.bot} is not in allowlist; refusing to send",
+        )
+        append_audit({
+            "action": "blocked",
+            "plan_id": plan_id,
+            "scenario": sc.id,
+            "target": sc.bot,
+            "transport": sc.transport,
+            "msg_sha256": msg_sha256(sc.send),
+            "test_mode": test_mode,
+            "verdict": result.verdict,
+            "error": result.error,
+        }, path=audit_path)
+        return result
 
     await pacer.wait()
+    append_audit({
+        "action": "send",
+        "plan_id": plan_id,
+        "scenario": sc.id,
+        "target": sc.bot,
+        "transport": sc.transport,
+        "msg_sha256": msg_sha256(sc.send),
+        "test_mode": test_mode,
+        "verdict": "PENDING",
+        "error": "",
+    }, path=audit_path)
+
     started = time.monotonic()
     sent = answered = expected_found = within_timeout = False
     reply_text = ""
@@ -156,10 +338,10 @@ async def run_scenario(client: TelegramClient, sc: Scenario, pacer: Pacer) -> St
             within_timeout = True  # conversation timeout already enforced
     except FloodWaitError as exc:  # honour the wait, never bypass
         error = f"FLOOD_WAIT {exc.seconds}s"
-        if exc.seconds <= 120:
+        if exc.seconds <= FLOOD_WAIT_CAP_S:
             await asyncio.sleep(exc.seconds)
         else:
-            error += " (not waiting: above 120s cap)"
+            error += f" (not waiting: above {FLOOD_WAIT_CAP_S}s cap)"
     except Exception as exc:  # noqa: BLE001 - report, do not crash the batch
         error = f"{type(exc).__name__}: {exc}"
 
@@ -172,11 +354,29 @@ async def run_scenario(client: TelegramClient, sc: Scenario, pacer: Pacer) -> St
         within_timeout=within_timeout, elapsed_ms=elapsed_ms, reply_text=reply_text,
         verdict=verdict_of(sent, answered, expected_found, within_timeout), error=error,
     )
-    result.evidence_path = write_evidence(sc, result)
+    result.evidence_path = write_evidence(sc, result, test_mode=test_mode, plan_id=plan_id)
+    append_audit({
+        "action": "result",
+        "plan_id": plan_id,
+        "scenario": sc.id,
+        "target": sc.bot,
+        "transport": sc.transport,
+        "msg_sha256": msg_sha256(sc.send),
+        "test_mode": test_mode,
+        "elapsed_ms": result.elapsed_ms,
+        "verdict": result.verdict,
+        "error": result.error,
+        "evidence": result.evidence_path,
+    }, path=audit_path)
     return result
 
 
-def write_evidence(sc: Scenario, result: StepResult) -> str:
+def write_evidence(
+    sc: Scenario,
+    result: StepResult,
+    test_mode: bool = False,
+    plan_id: str = "",
+) -> str:
     EVIDENCE_DIR.mkdir(parents=True, exist_ok=True)
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     path = EVIDENCE_DIR / f"{stamp}-{sc.id}.json"
@@ -188,6 +388,8 @@ def write_evidence(sc: Scenario, result: StepResult) -> str:
         "sent_text": sc.send,
         "expected": sc.expect,
         "timeout_ms": sc.timeout_ms,
+        "plan_id": plan_id,
+        "test_mode": test_mode,
         "verdict": result.verdict,
         "elapsed_ms": result.elapsed_ms,
         "sent": result.sent,
@@ -235,13 +437,53 @@ async def main_async(args: argparse.Namespace) -> int:
         print("pass --scenario <id> or --all", file=sys.stderr)
         return 2
 
+    try:
+        allowlist = load_allowlist()
+    except ValueError as exc:
+        print(f"invalid allowlist: {exc}", file=sys.stderr)
+        return 3
+
+    test_mode = is_test_mode()
+    plan = build_plan(selected, allowlist, test_mode=test_mode)
+
+    # Fail-closed default: plan only unless --apply is passed explicitly.
+    if not args.apply or args.plan:
+        for item in plan["items"]:
+            append_audit({
+                "action": "plan",
+                "plan_id": plan["plan_id"],
+                "scenario": item["scenario"],
+                "target": item["target"],
+                "transport": item["transport"],
+                "msg_sha256": item["send_sha256"],
+                "test_mode": test_mode,
+                "verdict": item["status"],
+                "error": item["reason"],
+            })
+        print(json.dumps(plan, ensure_ascii=False, indent=2))
+        return 3 if plan["has_blocked"] else 0
+
+    if args.confirm_plan and args.confirm_plan != plan["plan_id"]:
+        print(
+            f"plan_id mismatch: expected {plan['plan_id']}, got {args.confirm_plan}",
+            file=sys.stderr,
+        )
+        return 3
+
     client = make_client()
     pacer = Pacer()
     results: list[StepResult] = []
     await client.start()
     try:
         for sc in selected:
-            result = await run_scenario(client, sc, pacer)
+            result = await run_scenario(
+                client,
+                sc,
+                pacer,
+                allowlist=allowlist,
+                plan_id=plan["plan_id"],
+                test_mode=test_mode,
+            )
             results.append(result)
             print_result(result)
     finally:
@@ -262,6 +504,22 @@ def main() -> int:
     group.add_argument("--scenario", help="scenario id to run")
     group.add_argument("--all", action="store_true", help="run every scenario")
     group.add_argument("--list", action="store_true", help="list scenarios")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument(
+        "--plan",
+        action="store_true",
+        help="build and audit plan without sending (default fail-closed mode)",
+    )
+    mode.add_argument(
+        "--apply",
+        action="store_true",
+        help="connect to Telegram and execute allowed scenarios",
+    )
+    parser.add_argument(
+        "--confirm-plan",
+        default="",
+        help="require exact plan_id produced by --plan before sending",
+    )
     args = parser.parse_args()
     return asyncio.run(main_async(args))
 
