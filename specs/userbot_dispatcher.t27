@@ -1,0 +1,330 @@
+// SPDX-License-Identifier: Apache-2.0
+// userbot_dispatcher.t27 — единая спецификация управления юзерботом-диспетчером
+// (live-path тестирование ботов: пишет боту, нажимает кнопки, открывает Mini App).
+//
+// Контур: агент вносит изменение → выкладывает из git → юзербот проходит сценарий →
+// результат (тексты ответов, время, скриншоты Mini App) в отчёт → агент сам закрывает
+// задачу или откатывает.
+//
+// Транспорт: MTProto — для чатов (писать / нажимать кнопки / читать ответы);
+// Telegram Web (браузер) — для Mini App (клики + скриншоты).
+// Сценарий — как спека t27: что отправить, чего ждать, за какое время.
+//
+// Запуск в двух местах: шлюз релиза (после каждой выкладки) и по расписанию
+// (мониторинг 24/7). Сбой по расписанию уходит в админский канал через отдельного
+// бота-наблюдателя. Откат по результату: при падении после выкладки агент возвращает
+// прежний бинарник / юнит и сообщает.
+//
+// ; phi^2 + 1/phi^2 = 3 | TRINITY
+
+module UserBotDispatcher;
+
+// ========================================================================
+// 1. СЕРВИСНЫЕ КОНСТАНТЫ
+// ========================================================================
+
+pub const KIND : str = "userbot";
+pub const ID : str = "userbot-dispatcher";
+pub const NAME : str = "userbot-dispatcher";
+pub const REPO : str = "hermes-telegam";
+pub const VERSION : u8 = 1;
+
+// целевые боты для первого набора сценариев
+pub const BOT_T27AI : str = "@t27ai_bot";
+pub const BOT_T27AI_ID : u64 = 8527452024;
+pub const BOT_T27AI_TOKEN_ENV : str = "BOT_TOKEN_12";
+
+pub const BOT_HERMES : str = "@hermes_agent_t27_bot";
+
+pub const BOT_GOODTIME : str = "@GoodTimeAgency_bot";
+pub const GOODTIME_MINIAPP_BASE : str = "https://t.me/GoodTimeAgency_bot?start=";
+
+// ========================================================================
+// 2. ТРАНСПОРТЫ
+// ========================================================================
+
+pub enum Transport {
+    MTProto,        // чаты: писать, нажимать кнопки, читать ответы
+    TelegramWeb,    // Mini App: браузер, клики, скриншоты
+}
+
+// ========================================================================
+// 3. ВЕРДИКТ СЦЕНАРИЯ
+// ========================================================================
+
+pub enum Verdict {
+    PASS,   // сценарий пройден: отправлено, ответ пришёл, совпало ожидание, в límite времени
+    FAIL,   // сценарий не прошёл
+    SKIP,   // сценарий пропущен (например, нет тестового режима для платного события)
+    BLOCKED,// сценарий заблокирован условиями безопасности (например, реальный платёж)
+}
+
+// ========================================================================
+// 4. УСЛОВИЯ БЕЗОПАСНОСТИ (законы юзербота)
+// ========================================================================
+
+// отдельный тестовый номер, не личный аккаунт владельца
+pub const TEST_ACCOUNT_REQUIRED : bool = true;
+
+// только свои боты и только тестовые данные
+pub const OWN_BOTS_ONLY : bool = true;
+pub const TEST_DATA_ONLY : bool = true;
+
+// платежи (Stars, баланс) не должны тратиться; платное событие — только тестовый режим
+pub const NO_REAL_PAYMENTS : bool = true;
+pub const TEST_MODE_FOR_PAID_EVENTS : bool = true;
+
+// спокойный темп: несколько сообщений в минуту
+pub const MAX_MSGS_PER_MIN : u32 = 10;
+// при FLOOD_WAIT ждать, не обходить; без массовых рассылок (за флуд — бан навсегда)
+pub const HONOR_FLOOD_WAIT : bool = true;
+pub const NO_BROADCASTS : bool = true;
+
+// секреты: api_id, api_hash и файл сессии — на VPS как токены
+pub const SECRETS_ENV_FILE : bool = true;     // EnvironmentFile
+pub const SECRETS_FILE_MODE : u32 = 600;      // права 600
+pub const SECRETS_SEPARATE_USER : bool = true; // отдельный пользователь
+pub const SECRETS_NEVER_IN_CHAT : bool = true;
+pub const SECRETS_NEVER_IN_GIT : bool = true;
+
+// бронь для проверки помечается как тестовая и отменяется сразу
+pub const BOOKING_MARK_TEST : bool = true;
+pub const BOOKING_CANCEL_IMMEDIATELY : bool = true;
+pub const BOOKING_CHECK_LOGS_NO_INSERT : bool = true; // в логах нет book_event insert для тестовой брони
+
+// ========================================================================
+// 5. РЕЖИМЫ ЗАПУСКА
+// ========================================================================
+
+pub const MODE_RELEASE_GATEWAY : str = "release-gateway"; // после каждой выкладки (шлюз релиза)
+pub const MODE_SCHEDULED : str = "scheduled-monitoring";   // по расписанию (мониторинг 24/7)
+
+pub const SCHEDULE_CRON : str = "*/15 * * * *"; // проверка каждые 15 минут
+pub const SCHEDULE_TZ : str = "UTC";
+
+// ========================================================================
+// 6. БОТ-НАБЛЮДАТЕЛЬ И АДМИНСКИЙ КАНАЛ
+// ========================================================================
+
+pub const OBSERVER_BOT_REQUIRED : bool = true; // отдельный бот, не сам тестируемый юзербот
+pub const ADMIN_CHANNEL_ON_FAILURE : bool = true; // сбой по расписанию → админский канал
+
+// ========================================================================
+// 7. ГРАНИЦЫ АВТОНОМИИ
+// ========================================================================
+
+pub const AGENT_MAY_RUN_CHECKS : bool = true;      // агент сам запускает проверки
+pub const AGENT_MAY_READ_LOGS : bool = true;       // агент читает логи
+pub const AGENT_MAY_ROLLBACK_OWN_DEPLOY : bool = true; // агент откатывает СВОЮ выкладку
+
+pub const OWNER_GO_STOP_PROD : bool = true;        // остановка боевого сервиса — за владельцем (GO)
+pub const OWNER_GO_ROTATE_TOKENS : bool = true;    // перевыпуск токенов — за владельцем (GO)
+
+// ========================================================================
+// 8. СЦЕНАРИЙ A: /start для @t27ai_bot (чат, MTProto)
+// ========================================================================
+
+pub const SCEN_START_T27AI_ID : str = "start-t27ai-bot";
+pub const SCEN_START_T27AI_NAME : str = "/start для @t27ai_bot";
+pub const SCEN_START_T27AI_BOT : str = BOT_T27AI;
+pub const SCEN_START_T27AI_TRANSPORT : Transport = Transport.MTProto;
+pub const SCEN_START_T27AI_SEND : str = "/start";
+pub const SCEN_START_T27AI_EXPECT : str = "привет"; // ожидаем приветствие/меню после /start
+pub const SCEN_START_T27AI_TIMEOUT_MS : u32 = 30000;
+pub const SCEN_START_T27AI_TEST_ONLY : bool = true;
+pub const SCEN_START_T27AI_CANCEL_AFTER : bool = false;
+
+// ========================================================================
+// 9. СЦЕНАРИЙ B: /start для @hermes_agent_t27_bot (чат, MTProto)
+// ========================================================================
+
+pub const SCEN_START_HERMES_ID : str = "start-hermes-bot";
+pub const SCEN_START_HERMES_NAME : str = "/start для @hermes_agent_t27_bot";
+pub const SCEN_START_HERMES_BOT : str = BOT_HERMES;
+pub const SCEN_START_HERMES_TRANSPORT : Transport = Transport.MTProto;
+pub const SCEN_START_HERMES_SEND : str = "/start";
+pub const SCEN_START_HERMES_EXPECT : str = "привет";
+pub const SCEN_START_HERMES_TIMEOUT_MS : u32 = 30000;
+pub const SCEN_START_HERMES_TEST_ONLY : bool = true;
+pub const SCEN_START_HERMES_CANCEL_AFTER : bool = false;
+
+// ========================================================================
+// 10. СЦЕНАРИЙ C: живая бронь через @GoodTimeAgency_bot (Mini App, Telegram Web)
+// ========================================================================
+
+pub const SCEN_BOOK_GT_ID : str = "book-goodtimeagency";
+pub const SCEN_BOOK_GT_NAME : str = "живая бронь через @GoodTimeAgency_bot";
+pub const SCEN_BOOK_GT_BOT : str = BOT_GOODTIME;
+pub const SCEN_BOOK_GT_TRANSPORT : Transport = Transport.TelegramWeb;
+pub const SCEN_BOOK_GT_OPEN_URL : str = GOODTIME_MINIAPP_BASE; // открыть Mini App бота
+pub const SCEN_BOOK_GT_FIND_EVENT : str = "найти событие"; // шаг: найти событие в Mini App
+pub const SCEN_BOOK_GT_BOOK : str = "забронировать"; // шаг: забронировать
+pub const SCEN_BOOK_GT_EXPECT_CONFIRM : str = "подтвержден"; // ожидаем подтверждение брони
+pub const SCEN_BOOK_GT_TIMEOUT_MS : u32 = 60000;
+pub const SCEN_BOOK_GT_TEST_ONLY : bool = true;
+pub const SCEN_BOOK_GT_NO_REAL_PAYMENTS : bool = true;
+pub const SCEN_BOOK_GT_CANCEL_AFTER : bool = true; // отменить сразу после проверки
+pub const SCEN_BOOK_GT_CHECK_LOGS : bool = true;   // проверить логи без book_event insert
+
+// ========================================================================
+// 11. ПРЕДИКАТЫ И РЕШЕНИЯ
+// ========================================================================
+
+// éxito части сценария: отправлено, ответ пришёл, совпало ожидание, уложились во время
+pub fn step_ok(sent: bool, answered: bool, expected_found: bool, within_timeout: bool) -> bool {
+    return sent and answered and expected_found and within_timeout;
+}
+
+// вердикт по сценарию: пройден только если все шаги ок и не нарушены условия безопасности
+pub fn scenario_verdict(all_steps_ok: bool, safety_ok: bool, not_blocked: bool) -> Verdict {
+    if (!not_blocked) { return Verdict.BLOCKED; }
+    if (!safety_ok) { return Verdict.BLOCKED; }
+    if (all_steps_ok) { return Verdict.PASS; }
+    return Verdict.FAIL;
+}
+
+// спокойный темп: не более MAX_MSGS_PER_MIN в минуту
+pub fn msg_pace_ok(msgs_per_min: u32) -> bool {
+    return msgs_per_min <= MAX_MSGS_PER_MIN;
+}
+
+// FLOOD_WAIT соблюдается: ждём указанное время, не обходим ограничение
+pub fn flood_wait_respected(wait_s: u32, honored: bool) -> bool {
+    return honored;
+}
+
+// секреты в безопасности: EnvironmentFile, права 600, отдельный пользователь, не в чате, не в git
+pub fn secrets_ok(env_file: bool, mode_600: u32, separate_user: bool,
+                  not_in_chat: bool, not_in_git: bool) -> bool {
+    return env_file and mode_600 == SECRETS_FILE_MODE and separate_user
+        and not_in_chat and not_in_git;
+}
+
+// откат требуется: сценарий упал после выкладки (шлюз релиза)
+pub fn rollback_required(scenario_failed: bool, after_release: bool) -> bool {
+    return scenario_failed and after_release;
+}
+
+// шлюз релиза: после выкладки сценарий обязательно пройден
+pub fn release_gate_ok(scenario_passed: bool) -> bool {
+    return scenario_passed;
+}
+
+// мониторинг по расписанию: сценарий пройден, иначе сбой уходит в админский канал
+pub fn scheduled_ok(scenario_passed: bool) -> bool {
+    return scenario_passed;
+}
+
+// autonоmia: агент может закрыть задачу или откатить свою выкладку без GO владельца
+pub fn agent_may_act(run_checks: bool, read_logs: bool, rollback_own: bool,
+                     stop_prod: bool, rotate_tokens: bool) -> bool {
+    return run_checks and read_logs and rollback_own and !stop_prod and !rotate_tokens;
+}
+
+// ========================================================================
+// 12. ТЕСТЫ
+// ========================================================================
+
+test service_constants {
+    assert KIND == "userbot";
+    assert ID == "userbot-dispatcher";
+    assert VERSION == 1;
+    assert BOT_T27AI == "@t27ai_bot";
+    assert BOT_T27AI_ID == 8527452024;
+    assert BOT_GOODTIME == "@GoodTimeAgency_bot";
+}
+
+test safety_laws {
+    assert TEST_ACCOUNT_REQUIRED == true;
+    assert OWN_BOTS_ONLY == true;
+    assert TEST_DATA_ONLY == true;
+    assert NO_REAL_PAYMENTS == true;
+    assert MAX_MSGS_PER_MIN > 0 and MAX_MSGS_PER_MIN <= 20;
+    assert HONOR_FLOOD_WAIT == true;
+    assert NO_BROADCASTS == true;
+    assert SECRETS_ENV_FILE == true;
+    assert SECRETS_FILE_MODE == 600;
+    assert SECRETS_SEPARATE_USER == true;
+    assert SECRETS_NEVER_IN_CHAT == true;
+    assert SECRETS_NEVER_IN_GIT == true;
+    assert BOOKING_MARK_TEST == true;
+    assert BOOKING_CANCEL_IMMEDIATELY == true;
+    assert BOOKING_CHECK_LOGS_NO_INSERT == true;
+}
+
+test transport_kinds {
+    var t_chat : Transport = Transport.MTProto;
+    var t_app : Transport = Transport.TelegramWeb;
+    assert SCEN_START_T27AI_TRANSPORT == t_chat;
+    assert SCEN_START_HERMES_TRANSPORT == t_chat;
+    assert SCEN_BOOK_GT_TRANSPORT == t_app;
+}
+
+test scenarios_are_defined {
+    assert SCEN_START_T27AI_ID == "start-t27ai-bot";
+    assert SCEN_START_T27AI_SEND == "/start";
+    assert SCEN_START_T27AI_TIMEOUT_MS == 30000;
+    assert SCEN_START_HERMES_ID == "start-hermes-bot";
+    assert SCEN_START_HERMES_SEND == "/start";
+    assert SCEN_BOOK_GT_ID == "book-goodtimeagency";
+    assert SCEN_BOOK_GT_TRANSPORT == Transport.TelegramWeb;
+    assert SCEN_BOOK_GT_CANCEL_AFTER == true;
+    assert SCEN_BOOK_GT_CHECK_LOGS == true;
+}
+
+test step_ok_requires_all {
+    assert step_ok(true, true, true, true) == true;
+    assert step_ok(false, true, true, true) == false;
+    assert step_ok(true, false, true, true) == false;
+    assert step_ok(true, true, false, true) == false;
+    assert step_ok(true, true, true, false) == false;
+}
+
+test scenario_verdict {
+    assert scenario_verdict(true, true, true) == Verdict.PASS;
+    assert scenario_verdict(false, true, true) == Verdict.FAIL;
+    assert scenario_verdict(true, false, true) == Verdict.BLOCKED;
+    assert scenario_verdict(true, true, false) == Verdict.BLOCKED;
+}
+
+test msg_pace_bounds {
+    assert msg_pace_ok(1) == true;
+    assert msg_pace_ok(MAX_MSGS_PER_MIN) == true;
+    assert msg_pace_ok(MAX_MSGS_PER_MIN + 1) == false;
+}
+
+test secrets_ok_requires_all {
+    assert secrets_ok(true, 600, true, true, true) == true;
+    assert secrets_ok(false, 600, true, true, true) == false;
+    assert secrets_ok(true, 600, false, true, true) == false;
+    assert secrets_ok(true, 600, true, false, true) == false;
+    assert secrets_ok(true, 600, true, true, false) == false;
+    assert secrets_ok(true, 300, true, true, true) == false;
+}
+
+test rollback_after_release_only {
+    assert rollback_required(true, true) == true;
+    assert rollback_required(true, false) == false;
+    assert rollback_required(false, true) == false;
+}
+
+test release_gate_blocks_bad_deploy {
+    assert release_gate_ok(true) == true;
+    assert release_gate_ok(false) == false;
+}
+
+test scheduled_ok {
+    assert scheduled_ok(true) == true;
+    assert scheduled_ok(false) == false;
+}
+
+test agent_autonomy_bounds {
+    assert agent_may_act(true, true, true, false, false) == true;
+    assert agent_may_act(true, true, true, true, false) == false;  // остановка прода — не агент
+    assert agent_may_act(true, true, true, false, true) == false;  // ротация токенов — не агент
+    assert agent_may_act(false, true, true, false, false) == false;
+    assert agent_may_act(true, false, true, false, false) == false;
+    assert agent_may_act(true, true, false, false, false) == false;
+}
+
+// phi^2 + 1/phi^2 = 3 | TRINITY

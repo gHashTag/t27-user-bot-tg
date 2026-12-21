@@ -1,0 +1,41 @@
+# --- Секреты и сессии: никогда не коммитить ---
+*.session
+*.session-journal
+.env
+.env.local
+.env.*.local
+api_id
+api_hash
+*.key
+*.pem
+*.pem.*
+secret*
+credentials*
+token*
+vault/
+
+# IDE /编辑器
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+.DS_Store
+
+# Build / запуск
+__pycache__/
+*.pyc
+node_modules/
+dist/
+build/
+target/
+*.log
+
+# Логи и отчёты сценариев (могут содержать данные пользователей)
+logs/
+reports/
+*.screenshot.*
+
+# t27
+.trinity/
+.t27-cache/
