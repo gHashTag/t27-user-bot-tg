@@ -2,18 +2,27 @@
 // userbot_dispatcher.t27 — единая спецификация управления юзерботом-диспетчером
 // (live-path тестирование ботов: пишет боту, нажимает кнопки, открывает Mini App).
 //
+// Источники паттернов (собраны и сверены по реальному коду на диске):
+//   - 999-multibots-telegraf: маппинг ботов и тестовых токенов (BOT_TOKEN_12,
+//     BOT_TOKEN_TEST_1/2), очистка webhook перед polling (drop_pending_updates),
+//     производный secret_token, проверка кнопки меню web_app на старте.
+//   - good-time-agency: маршруты бронирования/отмены/waitlist, лимит 5 броней/мин
+//     (429 too_fast), 1 место (MVP), метрики event_bookings_*, predeploy CDP-smoke
+//     (cold WASM 20 s, MIN_DOM 120) и verify-prod (SHA-256 JS/WASM + /api/ping).
+//   - hermes-cicd-wt: fail-closed deploy-gate (отсутствующая проверка = false,
+//     упорядоченные стадии context -> build -> health -> smoke, обязательный откат
+//     при наличии предыдущего артефакта), cron health-check (*/30 UTC, retries=2),
+//     ON_FAILURE="admin-telegram".
+//   - t27os-ladder: ladder_watchdog (IDLE->RUNNING->STALLED->RECOVERING->FAILED,
+//     stale heartbeat 5 min, диск >= 10 GiB, backoff 1..60 s, recovery/h <= 3) и
+//     ladder_breaker (BREAKER_FAILS=2, cooldown 60 s, сброс по успеху).
+//   - t27-user-bot-tg + AGENT.md: ub_runner.py (Pacer, FLOOD_WAIT cap 120 s,
+//     exit-коды 0/1/2/3, append-only evidence), deploy/hermes-ub.{service,timer},
+//     bin/tri и команды /ub с confirm-gate для мутаций.
+//
 // Контур: агент вносит изменение → выкладывает из git → юзербот проходит сценарий →
 // результат (тексты ответов, время, скриншоты Mini App) в отчёт → агент сам закрывает
 // задачу или откатывает.
-//
-// Транспорт: MTProto — для чатов (писать / нажимать кнопки / читать ответы);
-// Telegram Web (браузер) — для Mini App (клики + скриншоты).
-// Сценарий — как спека t27: что отправить, чего ждать, за какое время.
-//
-// Запуск в двух местах: шлюз релиза (после каждой выкладки) и по расписанию
-// (мониторинг 24/7). Сбой по расписанию уходит в админский канал через отдельного
-// бота-наблюдателя. Откат по результату: при падении после выкладки агент возвращает
-// прежний бинарник / юнит и сообщает.
 //
 // ; phi^2 + 1/phi^2 = 3 | TRINITY
 
@@ -27,12 +36,20 @@ pub const KIND : str = "userbot";
 pub const ID : str = "userbot-dispatcher";
 pub const NAME : str = "userbot-dispatcher";
 pub const REPO : str = "hermes-telegam";
-pub const VERSION : u8 = 1;
+pub const GITHUB_REPO : str = "gHashTag/t27-user-bot-tg";
+pub const CONTROL_AGENT : str = "hermes-telegam";
+pub const VERSION : u8 = 2;
 
 // целевые боты для первого набора сценариев
 pub const BOT_T27AI : str = "@t27ai_bot";
 pub const BOT_T27AI_ID : u64 = 8527452024;
 pub const BOT_T27AI_TOKEN_ENV : str = "BOT_TOKEN_12";
+
+// тестовые боты из 999-multibots-telegraf/src/core/getBotTokenByName.ts
+pub const BOT_TEST_1 : str = "@ai_koshey_bot";
+pub const BOT_TEST_1_TOKEN_ENV : str = "BOT_TOKEN_TEST_1";
+pub const BOT_TEST_2 : str = "@clip_maker_neuro_bot";
+pub const BOT_TEST_2_TOKEN_ENV : str = "BOT_TOKEN_TEST_2";
 
 pub const BOT_HERMES : str = "@hermes_agent_t27_bot";
 
@@ -40,7 +57,7 @@ pub const BOT_GOODTIME : str = "@GoodTimeAgency_bot";
 pub const GOODTIME_MINIAPP_BASE : str = "https://t.me/GoodTimeAgency_bot?start=";
 
 // ========================================================================
-// 2. ТРАНСПОРТЫ
+// 2. ТРАНСПОРТЫ, ВЕРДИКТЫ, СОСТОЯНИЯ И EXIT-КОДЫ
 // ========================================================================
 
 pub enum Transport {
@@ -48,19 +65,37 @@ pub enum Transport {
     TelegramWeb,    // Mini App: браузер, клики, скриншоты
 }
 
-// ========================================================================
-// 3. ВЕРДИКТ СЦЕНАРИЯ
-// ========================================================================
-
 pub enum Verdict {
-    PASS,   // сценарий пройден: отправлено, ответ пришёл, совпало ожидание, в límite времени
-    FAIL,   // сценарий не прошёл
-    SKIP,   // сценарий пропущен (например, нет тестового режима для платного события)
-    BLOCKED,// сценарий заблокирован условиями безопасности (например, реальный платёж)
+    PASS,    // сценарий пройден: отправлено, ответ пришёл, совпало ожидание, в лимите времени
+    FAIL,    // сценарий не прошёл
+    SKIP,    // сценарий пропущен (например, неподдерживаемый транспорт / нет test mode)
+    BLOCKED, // сценарий заблокирован условиями безопасности (например, реальный платёж)
 }
 
+// автомат состояний сервиса (из ladder_watchdog.t27)
+pub enum ServiceState {
+    IDLE,
+    RUNNING,
+    STALLED,
+    RECOVERING,
+    FAILED,
+}
+
+// стадии шлюза релиза (из hermes-cicd-wt/deployment/ci-bridge/spec/deploy-gate.t27)
+pub const STAGE_SHIPPED : u8 = 0;
+pub const STAGE_CONTEXT_INCOMPLETE : u8 = 1;
+pub const STAGE_BUILD_FAILED : u8 = 2;
+pub const STAGE_HEALTH_GATE_FAILED : u8 = 3;
+pub const STAGE_SMOKE_FAILED : u8 = 4;
+
+// exit-коды исполнителя runner/ub_runner.py
+pub const EXIT_PASS : u8 = 0;
+pub const EXIT_FAIL : u8 = 1;
+pub const EXIT_USAGE : u8 = 2;
+pub const EXIT_BLOCKED : u8 = 3;
+
 // ========================================================================
-// 4. УСЛОВИЯ БЕЗОПАСНОСТИ (законы юзербота)
+// 3. УСЛОВИЯ БЕЗОПАСНОСТИ (законы юзербота)
 // ========================================================================
 
 // отдельный тестовый номер, не личный аккаунт владельца
@@ -74,16 +109,20 @@ pub const TEST_DATA_ONLY : bool = true;
 pub const NO_REAL_PAYMENTS : bool = true;
 pub const TEST_MODE_FOR_PAID_EVENTS : bool = true;
 
-// спокойный темп: несколько сообщений в минуту
+// спокойный темп: не более 10 сообщений в минуту, окно 60 с
 pub const MAX_MSGS_PER_MIN : u32 = 10;
-// при FLOOD_WAIT ждать, не обходить; без массовых рассылок (за флуд — бан навсегда)
+pub const PACING_WINDOW_S : u32 = 60;
+// при FLOOD_WAIT ждать, не обходить; выше капа 120 с — записать и выйти (не вешать крон)
 pub const HONOR_FLOOD_WAIT : bool = true;
+pub const FLOOD_WAIT_CAP_S : u32 = 120;
 pub const NO_BROADCASTS : bool = true;
 
 // секреты: api_id, api_hash и файл сессии — на VPS как токены
-pub const SECRETS_ENV_FILE : bool = true;     // EnvironmentFile
-pub const SECRETS_FILE_MODE : u32 = 600;      // права 600
+pub const SECRETS_ENV_FILE : bool = true;      // EnvironmentFile=/etc/hermes/ub.env
+pub const SECRETS_ENV_PATH : str = "/etc/hermes/ub.env";
+pub const SECRETS_FILE_MODE : u32 = 600;       // права 600
 pub const SECRETS_SEPARATE_USER : bool = true; // отдельный пользователь
+pub const SECRETS_USER : str = "hermes-bot";
 pub const SECRETS_NEVER_IN_CHAT : bool = true;
 pub const SECRETS_NEVER_IN_GIT : bool = true;
 
@@ -92,36 +131,143 @@ pub const BOOKING_MARK_TEST : bool = true;
 pub const BOOKING_CANCEL_IMMEDIATELY : bool = true;
 pub const BOOKING_CHECK_LOGS_NO_INSERT : bool = true; // в логах нет book_event insert для тестовой брони
 
+// доступ к чат-командам /ub только от Telegram ID владельца
+pub const OWNER_TG_ID_REQUIRED : bool = true;
+pub const IGNORE_UNKNOWN_SENDERS : bool = true;
+
+// изоляция systemd (из deploy/hermes-ub.service)
+pub const SYSTEMD_NO_NEW_PRIVILEGES : bool = true;
+pub const SYSTEMD_PRIVATE_TMP : bool = true;
+pub const SYSTEMD_PROTECT_SYSTEM_STRICT : bool = true;
+pub const SYSTEMD_PROTECT_HOME : bool = true;
+pub const SYSTEMD_TIMEOUT_START_S : u32 = 600;
+pub const PAUSED_FLAG_FILE : str = "loop/PAUSED";
+
 // ========================================================================
-// 5. РЕЖИМЫ ЗАПУСКА
+// 4. РЕЖИМЫ ЗАПУСКА И РАСПИСАНИЕ
 // ========================================================================
 
 pub const MODE_RELEASE_GATEWAY : str = "release-gateway"; // после каждой выкладки (шлюз релиза)
-pub const MODE_SCHEDULED : str = "scheduled-monitoring";   // по расписанию (мониторинг 24/7)
+pub const MODE_SCHEDULED : str = "scheduled-monitoring";  // по расписанию (мониторинг 24/7)
 
-pub const SCHEDULE_CRON : str = "*/15 * * * *"; // проверка каждые 15 минут
+pub const SCHEDULE_CRON : str = "*/15 * * * *";           // проверка каждые 15 минут
 pub const SCHEDULE_TZ : str = "UTC";
+pub const SYSTEMD_ON_CALENDAR : str = "*:0/15";           // deploy/hermes-ub.timer
+pub const SYSTEMD_RANDOMIZED_DELAY_S : u32 = 30;
+pub const SYSTEMD_PERSISTENT : bool = true;
+
+// эталон из hermes-cicd-wt/specs/functions/monitoring-health-check.t27
+pub const HEALTH_CHECK_CRON_REF : str = "*/30 * * * *";
+pub const HEALTH_CHECK_RETRIES_REF : u8 = 2;
 
 // ========================================================================
-// 6. БОТ-НАБЛЮДАТЕЛЬ И АДМИНСКИЙ КАНАЛ
+// 5. БОТ-НАБЛЮДАТЕЛЬ, АДМИНСКИЙ КАНАЛ И ЧАТ-АДМИНКА (/ub)
 // ========================================================================
 
-pub const OBSERVER_BOT_REQUIRED : bool = true; // отдельный бот, не сам тестируемый юзербот
+pub const OBSERVER_BOT_REQUIRED : bool = true;    // отдельный бот, не сам тестируемый юзербот
 pub const ADMIN_CHANNEL_ON_FAILURE : bool = true; // сбой по расписанию → админский канал
+pub const ON_FAILURE_ROUTE : str = "admin-telegram";
+
+// команды управления из AGENT.md и bin/tri (confirm-gate для меняющих состояние)
+pub const CMD_STATUS : str = "/ub status";
+pub const CMD_RUN : str = "/ub run";
+pub const CMD_RUNALL : str = "/ub runall";
+pub const CMD_LAST : str = "/ub last";
+pub const CMD_SCHEDULE : str = "/ub schedule";
+pub const CMD_PAUSE : str = "/ub pause";
+pub const CMD_RESUME : str = "/ub resume";
+
+pub const CONFIRM_GATE_RUNALL : bool = true;
+pub const CONFIRM_GATE_SCHEDULE : bool = true;
+pub const CONFIRM_GATE_PAUSE : bool = true;
+pub const CONFIRM_GATE_RESUME : bool = true;
+pub const CONFIRM_GATE_BOOKING : bool = true;
 
 // ========================================================================
-// 7. ГРАНИЦЫ АВТОНОМИИ
+// 6. ГРАНИЦЫ АВТОНОМИИ
 // ========================================================================
 
-pub const AGENT_MAY_RUN_CHECKS : bool = true;      // агент сам запускает проверки
-pub const AGENT_MAY_READ_LOGS : bool = true;       // агент читает логи
+pub const AGENT_MAY_RUN_CHECKS : bool = true;          // агент сам запускает проверки
+pub const AGENT_MAY_READ_LOGS : bool = true;           // агент читает логи
 pub const AGENT_MAY_ROLLBACK_OWN_DEPLOY : bool = true; // агент откатывает СВОЮ выкладку
 
-pub const OWNER_GO_STOP_PROD : bool = true;        // остановка боевого сервиса — за владельцем (GO)
-pub const OWNER_GO_ROTATE_TOKENS : bool = true;    // перевыпуск токенов — за владельцем (GO)
+pub const OWNER_GO_STOP_PROD : bool = true;            // остановка боевого сервиса — за владельцем (GO)
+pub const OWNER_GO_ROTATE_TOKENS : bool = true;        // перевыпуск токенов — за владельцем (GO)
 
 // ========================================================================
-// 8. СЦЕНАРИЙ A: /start для @t27ai_bot (чат, MTProto)
+// 7. ПРЕДПРОВЕРКИ БОТОВ И MINI APP (из 999-multibots и good-time-agency)
+// ========================================================================
+
+// 999-multibots-telegraf: перед polling снять активный webhook (защита от 409 и старого Railway)
+pub const CLEAR_WEBHOOK_BEFORE_POLLING : bool = true;
+pub const DROP_PENDING_UPDATES_ON_CLEAR : bool = true;
+pub const DERIVED_WEBHOOK_SECRET_REQUIRED : bool = true; // webhookSecretFor(token), не литерал
+pub const MENU_BUTTON_CHECK_NON_FATAL : bool = true;     // ошибка web_app menuButton — warning, не сбой старта
+
+// good-time-agency/src/api/events.rs: реальные ограничения API бронирования
+pub const GT_BOOK_ROUTE : str = "/events/:id/book";
+pub const GT_CANCEL_MY_ROUTE : str = "/events/bookings/:booking_id/cancel";
+pub const GT_CANCEL_ADMIN_ROUTE : str = "/admin/events/:id/bookings/:booking_id/cancel";
+pub const GT_WAITLIST_ROUTE : str = "/events/:id/waitlist";
+pub const GT_BOOKING_RL_WINDOW_S : u32 = 60;
+pub const GT_BOOKING_RL_MAX_ATTEMPTS : u32 = 5;          // >5 попыток/мин -> HTTP 429 too_fast
+pub const GT_BOOKING_MVP_MAX_SEATS : u32 = 1;
+pub const GT_BOOKING_LOG_INSERT : str = "book_event insert";
+pub const GT_BOOKING_METRIC_CREATED : str = "event_bookings_created_total";
+pub const GT_BOOKING_METRIC_CANCELLED : str = "event_bookings_cancelled_total";
+
+// good-time-agency/scripts/cdp_smoke.py + verify-prod.sh + loop/SKILL.md
+pub const MINIAPP_WASM_SETTLE_S : u32 = 20;              // окно холодной компиляции WASM
+pub const MINIAPP_MIN_DOM_LEN : u32 = 120;
+pub const MINIAPP_PROLONG_WEBVIEW_S : u32 = 60;          // prolongWebView раз в 60 с
+pub const MINIAPP_VERIFY_ASSET_SHA256 : bool = true;     // verify-prod.sh сверяет SHA-256 JS/WASM
+pub const MINIAPP_VERIFY_PING_ENDPOINT : str = "/api/ping";
+pub const TELEGRAM_TEST_SERVER_ALLOWED : bool = true;    // /test/ разрешает HTTP без TLS
+
+// ========================================================================
+// 8. WATCHDOG И CIRCUIT BREAKER (из t27os-ladder)
+// ========================================================================
+
+// ladder_watchdog.t27
+pub const STALE_TIMEOUT_MS : u64 = 300000;               // 5 мин без heartbeat = STALLED
+pub const HEARTBEAT_INTERVAL_MS : u64 = 30000;           // 30 с между пульсами
+pub const DISK_THRESHOLD_GIB : u64 = 10;                 // не стартовать при < 10 GiB
+pub const MAX_RETRIES : u32 = 4;                         // 1, 2, 4, 8 s, кап 60 s
+pub const RETRY_BASE_MS : u64 = 1000;
+pub const RETRY_CAP_MS : u64 = 60000;
+pub const RECOVERY_ATTEMPTS_PER_HOUR : u32 = 3;
+pub const CHECKPOINT_ATOMIC_RENAME : bool = true;
+
+// ladder_breaker.t27
+pub const BREAKER_FAILS : u32 = 2;                       // 2 подряд ошибки -> пауза провайдера
+pub const BREAKER_COOLDOWN_MS : u64 = 60000;             // охлаждение 60 с
+pub const DEFAULT_CONCURRENCY : u32 = 4;
+
+// структуры контроля (evidence, heartbeat, breaker)
+pub struct BreakerState {
+    fails : u32,
+    open_until_ms : u64,
+}
+
+pub struct Heartbeat {
+    last_ok_ms : u64,
+    state : ServiceState,
+    checkpoint_id : str,
+}
+
+pub struct EvidenceRecord {
+    scenario_id : str,
+    verdict : Verdict,
+    elapsed_ms : u32,
+    sent : bool,
+    answered : bool,
+    expected_found : bool,
+    within_timeout : bool,
+    error : str,
+}
+
+// ========================================================================
+// 9. СЦЕНАРИЙ A: /start для @t27ai_bot (чат, MTProto)
 // ========================================================================
 
 pub const SCEN_START_T27AI_ID : str = "start-t27ai-bot";
@@ -129,13 +275,13 @@ pub const SCEN_START_T27AI_NAME : str = "/start для @t27ai_bot";
 pub const SCEN_START_T27AI_BOT : str = BOT_T27AI;
 pub const SCEN_START_T27AI_TRANSPORT : Transport = Transport.MTProto;
 pub const SCEN_START_T27AI_SEND : str = "/start";
-pub const SCEN_START_T27AI_EXPECT : str = "привет"; // ожидаем приветствие/меню после /start
+pub const SCEN_START_T27AI_EXPECT : str = "привет"; // мягкая подстрока; главный сигнал — ответ вовремя
 pub const SCEN_START_T27AI_TIMEOUT_MS : u32 = 30000;
 pub const SCEN_START_T27AI_TEST_ONLY : bool = true;
 pub const SCEN_START_T27AI_CANCEL_AFTER : bool = false;
 
 // ========================================================================
-// 9. СЦЕНАРИЙ B: /start для @hermes_agent_t27_bot (чат, MTProto)
+// 10. СЦЕНАРИЙ B: /start для @hermes_agent_t27_bot (чат, MTProto)
 // ========================================================================
 
 pub const SCEN_START_HERMES_ID : str = "start-hermes-bot";
@@ -149,17 +295,17 @@ pub const SCEN_START_HERMES_TEST_ONLY : bool = true;
 pub const SCEN_START_HERMES_CANCEL_AFTER : bool = false;
 
 // ========================================================================
-// 10. СЦЕНАРИЙ C: живая бронь через @GoodTimeAgency_bot (Mini App, Telegram Web)
+// 11. СЦЕНАРИЙ C: живая бронь через @GoodTimeAgency_bot (Mini App, Telegram Web)
 // ========================================================================
 
 pub const SCEN_BOOK_GT_ID : str = "book-goodtimeagency";
 pub const SCEN_BOOK_GT_NAME : str = "живая бронь через @GoodTimeAgency_bot";
 pub const SCEN_BOOK_GT_BOT : str = BOT_GOODTIME;
 pub const SCEN_BOOK_GT_TRANSPORT : Transport = Transport.TelegramWeb;
-pub const SCEN_BOOK_GT_OPEN_URL : str = GOODTIME_MINIAPP_BASE; // открыть Mini App бота
-pub const SCEN_BOOK_GT_FIND_EVENT : str = "найти событие"; // шаг: найти событие в Mini App
-pub const SCEN_BOOK_GT_BOOK : str = "забронировать"; // шаг: забронировать
-pub const SCEN_BOOK_GT_EXPECT_CONFIRM : str = "подтвержден"; // ожидаем подтверждение брони
+pub const SCEN_BOOK_GT_OPEN_URL : str = GOODTIME_MINIAPP_BASE;
+pub const SCEN_BOOK_GT_FIND_EVENT : str = "найти событие";
+pub const SCEN_BOOK_GT_BOOK : str = "забронировать";
+pub const SCEN_BOOK_GT_EXPECT_CONFIRM : str = "подтвержден";
 pub const SCEN_BOOK_GT_TIMEOUT_MS : u32 = 60000;
 pub const SCEN_BOOK_GT_TEST_ONLY : bool = true;
 pub const SCEN_BOOK_GT_NO_REAL_PAYMENTS : bool = true;
@@ -167,10 +313,10 @@ pub const SCEN_BOOK_GT_CANCEL_AFTER : bool = true; // отменить сраз�
 pub const SCEN_BOOK_GT_CHECK_LOGS : bool = true;   // проверить логи без book_event insert
 
 // ========================================================================
-// 11. ПРЕДИКАТЫ И РЕШЕНИЯ
+// 12. ПРЕДИКАТЫ И РЕШЕНИЯ
 // ========================================================================
 
-// éxito части сценария: отправлено, ответ пришёл, совпало ожидание, уложились во время
+// успех шага сценария: отправлено, ответ пришёл, совпало ожидание, уложились во время
 pub fn step_ok(sent: bool, answered: bool, expected_found: bool, within_timeout: bool) -> bool {
     return sent and answered and expected_found and within_timeout;
 }
@@ -183,14 +329,40 @@ pub fn scenario_verdict(all_steps_ok: bool, safety_ok: bool, not_blocked: bool) 
     return Verdict.FAIL;
 }
 
+// проверка всех законов безопасности (не даёт vacuous-тестов)
+pub fn safety_laws_hold(
+    test_account: bool,
+    own_bots: bool,
+    test_data: bool,
+    no_real_payments: bool,
+    honor_flood_wait: bool,
+    no_broadcasts: bool,
+    max_msgs: u32,
+) -> bool {
+    return test_account and own_bots and test_data and no_real_payments
+        and honor_flood_wait and no_broadcasts and max_msgs > 0 and max_msgs <= 20;
+}
+
 // спокойный темп: не более MAX_MSGS_PER_MIN в минуту
 pub fn msg_pace_ok(msgs_per_min: u32) -> bool {
     return msgs_per_min <= MAX_MSGS_PER_MIN;
 }
 
-// FLOOD_WAIT соблюдается: ждём указанное время, не обходим ограничение
+// темп бронирований в good-time-agency: не выше 5 попыток/мин (иначе HTTP 429 too_fast)
+pub fn booking_rate_ok(attempts_per_min: u32, seats: u32) -> bool {
+    return attempts_per_min > 0
+        and attempts_per_min <= GT_BOOKING_RL_MAX_ATTEMPTS
+        and seats >= 1
+        and seats <= GT_BOOKING_MVP_MAX_SEATS;
+}
+
+// FLOOD_WAIT соблюдается: ждём до капа 120 с; выше — логируем и выходим без зависания крона
 pub fn flood_wait_respected(wait_s: u32, honored: bool) -> bool {
     return honored;
+}
+
+pub fn flood_wait_should_sleep(wait_s: u32) -> bool {
+    return wait_s > 0 and wait_s <= FLOOD_WAIT_CAP_S;
 }
 
 // секреты в безопасности: EnvironmentFile, права 600, отдельный пользователь, не в чате, не в git
@@ -200,9 +372,57 @@ pub fn secrets_ok(env_file: bool, mode_600: u32, separate_user: bool,
         and not_in_chat and not_in_git;
 }
 
+// fail-closed из deploy-gate.t27: невыполненная проверка (given=false) = false
+pub fn gate_passed(gate_given: bool, gate_value: bool) -> bool {
+    if (gate_given) { return gate_value; }
+    return false;
+}
+
+pub fn can_ship(
+    context_ok: bool,
+    built: bool,
+    gate_given: bool,
+    gate_value: bool,
+    smoke_given: bool,
+    smoke_value: bool,
+) -> bool {
+    return context_ok
+        and built
+        and gate_passed(gate_given, gate_value)
+        and gate_passed(smoke_given, smoke_value);
+}
+
+pub fn ship_stage(
+    context_ok: bool,
+    built: bool,
+    gate_given: bool,
+    gate_value: bool,
+    smoke_given: bool,
+    smoke_value: bool,
+) -> u8 {
+    if (!context_ok) { return STAGE_CONTEXT_INCOMPLETE; }
+    if (!built) { return STAGE_BUILD_FAILED; }
+    if (!gate_passed(gate_given, gate_value)) { return STAGE_HEALTH_GATE_FAILED; }
+    if (!gate_passed(smoke_given, smoke_value)) { return STAGE_SMOKE_FAILED; }
+    return STAGE_SHIPPED;
+}
+
 // откат требуется: сценарий упал после выкладки (шлюз релиза)
 pub fn rollback_required(scenario_failed: bool, after_release: bool) -> bool {
     return scenario_failed and after_release;
+}
+
+// расширенный откат из deploy-gate.t27: обязателен, если gate/smoke не прошли и прошлый образ сохранён
+pub fn deploy_rollback_required(
+    gate_given: bool,
+    gate_value: bool,
+    smoke_given: bool,
+    smoke_value: bool,
+    previous_kept: bool,
+) -> bool {
+    var gate_ok : bool = gate_passed(gate_given, gate_value);
+    var smoke_ok : bool = gate_passed(smoke_given, smoke_value);
+    return (!gate_ok or !smoke_ok) and previous_kept;
 }
 
 // шлюз релиза: после выкладки сценарий обязательно пройден
@@ -215,41 +435,99 @@ pub fn scheduled_ok(scenario_passed: bool) -> bool {
     return scenario_passed;
 }
 
-// autonоmia: агент может закрыть задачу или откатить свою выкладку без GO владельца
+// проверка команды /ub из AGENT.md (confirm-gate для мутаций, только владелец, без паузы)
+pub fn command_allowed(
+    is_owner: bool,
+    is_mutating: bool,
+    confirmed: bool,
+    paused: bool,
+    is_resume: bool,
+) -> bool {
+    if (!is_owner) { return false; }
+    if (paused and !is_resume) { return false; }
+    if (is_mutating and !confirmed) { return false; }
+    return true;
+}
+
+// автономия: агент может закрыть задачу или откатить свою выкладку без GO владельца
 pub fn agent_may_act(run_checks: bool, read_logs: bool, rollback_own: bool,
                      stop_prod: bool, rotate_tokens: bool) -> bool {
     return run_checks and read_logs and rollback_own and !stop_prod and !rotate_tokens;
 }
 
+// watchdog: устаревание heartbeat и порог диска (из ladder_watchdog.t27)
+pub fn heartbeat_stale(now_ms: u64, last_ok_ms: u64) -> bool {
+    if (now_ms <= last_ok_ms) { return false; }
+    return (now_ms - last_ok_ms) > STALE_TIMEOUT_MS;
+}
+
+pub fn disk_ok(free_gib: u64) -> bool {
+    return free_gib >= DISK_THRESHOLD_GIB;
+}
+
+// circuit breaker (из ladder_breaker.t27)
+pub fn breaker_is_open(now_ms: u64, open_until_ms: u64) -> bool {
+    return now_ms < open_until_ms;
+}
+
+pub fn breaker_should_open(fails: u32) -> bool {
+    return fails >= BREAKER_FAILS;
+}
+
+// exit-код исполнителя runner/ub_runner.py
+pub fn runner_exit_code(has_fail: bool, has_blocked: bool) -> u8 {
+    if (has_fail) { return EXIT_FAIL; }
+    if (has_blocked) { return EXIT_BLOCKED; }
+    return EXIT_PASS;
+}
+
+// проверка результата Mini App (из good-time-agency/scripts/cdp_smoke.py + verify-prod.sh)
+pub fn miniapp_smoke_ok(
+    dom_len: u32,
+    marker_found: bool,
+    console_errors: u32,
+    sha256_match: bool,
+    ping_ok: bool,
+) -> bool {
+    return dom_len >= MINIAPP_MIN_DOM_LEN
+        and marker_found
+        and console_errors == 0
+        and sha256_match
+        and ping_ok;
+}
+
 // ========================================================================
-// 12. ТЕСТЫ
+// 13. ТЕСТЫ
 // ========================================================================
 
 test service_constants {
     assert KIND == "userbot";
     assert ID == "userbot-dispatcher";
-    assert VERSION == 1;
+    assert VERSION == 2;
     assert BOT_T27AI == "@t27ai_bot";
     assert BOT_T27AI_ID == 8527452024;
     assert BOT_GOODTIME == "@GoodTimeAgency_bot";
+    assert GITHUB_REPO == "gHashTag/t27-user-bot-tg";
+    assert BOT_TEST_1_TOKEN_ENV == "BOT_TOKEN_TEST_1";
 }
 
 test safety_laws {
-    assert TEST_ACCOUNT_REQUIRED == true;
-    assert OWN_BOTS_ONLY == true;
-    assert TEST_DATA_ONLY == true;
-    assert NO_REAL_PAYMENTS == true;
-    assert MAX_MSGS_PER_MIN > 0 and MAX_MSGS_PER_MIN <= 20;
-    assert HONOR_FLOOD_WAIT == true;
-    assert NO_BROADCASTS == true;
-    assert SECRETS_ENV_FILE == true;
-    assert SECRETS_FILE_MODE == 600;
-    assert SECRETS_SEPARATE_USER == true;
-    assert SECRETS_NEVER_IN_CHAT == true;
-    assert SECRETS_NEVER_IN_GIT == true;
-    assert BOOKING_MARK_TEST == true;
-    assert BOOKING_CANCEL_IMMEDIATELY == true;
-    assert BOOKING_CHECK_LOGS_NO_INSERT == true;
+    assert safety_laws_hold(
+        TEST_ACCOUNT_REQUIRED,
+        OWN_BOTS_ONLY,
+        TEST_DATA_ONLY,
+        NO_REAL_PAYMENTS,
+        HONOR_FLOOD_WAIT,
+        NO_BROADCASTS,
+        MAX_MSGS_PER_MIN,
+    ) == true;
+    assert safety_laws_hold(false, true, true, true, true, true, 10) == false;
+    assert safety_laws_hold(true, true, true, false, true, true, 10) == false;
+    assert safety_laws_hold(true, true, true, true, true, true, 25) == false;
+    assert secrets_ok(SECRETS_ENV_FILE, SECRETS_FILE_MODE, SECRETS_SEPARATE_USER,
+                      SECRETS_NEVER_IN_CHAT, SECRETS_NEVER_IN_GIT) == true;
+    assert BOOKING_MARK_TEST == true and BOOKING_CANCEL_IMMEDIATELY == true
+        and BOOKING_CHECK_LOGS_NO_INSERT == true;
 }
 
 test transport_kinds {
@@ -287,10 +565,22 @@ test scenario_verdict {
     assert scenario_verdict(true, true, false) == Verdict.BLOCKED;
 }
 
-test msg_pace_bounds {
+test msg_pace_and_flood_wait {
     assert msg_pace_ok(1) == true;
     assert msg_pace_ok(MAX_MSGS_PER_MIN) == true;
     assert msg_pace_ok(MAX_MSGS_PER_MIN + 1) == false;
+    assert flood_wait_should_sleep(30) == true;
+    assert flood_wait_should_sleep(FLOOD_WAIT_CAP_S) == true;
+    assert flood_wait_should_sleep(FLOOD_WAIT_CAP_S + 1) == false;
+    assert flood_wait_should_sleep(0) == false;
+}
+
+test booking_rate_limits {
+    assert booking_rate_ok(1, 1) == true;
+    assert booking_rate_ok(GT_BOOKING_RL_MAX_ATTEMPTS, 1) == true;
+    assert booking_rate_ok(GT_BOOKING_RL_MAX_ATTEMPTS + 1, 1) == false;
+    assert booking_rate_ok(1, 2) == false; // MVP: 1 место на бронь
+    assert booking_rate_ok(0, 1) == false;
 }
 
 test secrets_ok_requires_all {
@@ -302,20 +592,44 @@ test secrets_ok_requires_all {
     assert secrets_ok(true, 300, true, true, true) == false;
 }
 
-test rollback_after_release_only {
+test deploy_gate_fail_closed {
+    assert gate_passed(false, true) == false;
+    assert gate_passed(true, false) == false;
+    assert gate_passed(true, true) == true;
+    assert can_ship(true, true, true, true, true, true) == true;
+    assert can_ship(true, true, false, true, true, true) == false;
+    assert can_ship(true, true, true, true, false, true) == false;
+    assert ship_stage(false, true, true, true, true, true) == STAGE_CONTEXT_INCOMPLETE;
+    assert ship_stage(true, false, true, true, true, true) == STAGE_BUILD_FAILED;
+    assert ship_stage(true, true, false, true, true, true) == STAGE_HEALTH_GATE_FAILED;
+    assert ship_stage(true, true, true, true, false, true) == STAGE_SMOKE_FAILED;
+    assert ship_stage(true, true, true, true, true, true) == STAGE_SHIPPED;
+}
+
+test rollback_rules {
     assert rollback_required(true, true) == true;
     assert rollback_required(true, false) == false;
     assert rollback_required(false, true) == false;
+    assert deploy_rollback_required(true, false, true, true, true) == true;
+    assert deploy_rollback_required(true, true, false, true, true) == true;
+    assert deploy_rollback_required(true, false, true, true, false) == false;
+    assert deploy_rollback_required(true, true, true, true, true) == false;
 }
 
-test release_gate_blocks_bad_deploy {
+test release_gate_and_schedule {
     assert release_gate_ok(true) == true;
     assert release_gate_ok(false) == false;
-}
-
-test scheduled_ok {
     assert scheduled_ok(true) == true;
     assert scheduled_ok(false) == false;
+}
+
+test command_confirm_gate {
+    assert command_allowed(true, false, false, false, false) == true;  // /ub status
+    assert command_allowed(false, false, false, false, false) == false; // чужой отправитель
+    assert command_allowed(true, true, false, false, false) == false;   // /ub runall без подтверждения
+    assert command_allowed(true, true, true, false, false) == true;     // /ub runall с Да
+    assert command_allowed(true, false, false, true, false) == false;   // на паузе нельзя run
+    assert command_allowed(true, true, true, true, true) == true;       // /ub resume снимает паузу
 }
 
 test agent_autonomy_bounds {
@@ -325,6 +639,43 @@ test agent_autonomy_bounds {
     assert agent_may_act(false, true, true, false, false) == false;
     assert agent_may_act(true, false, true, false, false) == false;
     assert agent_may_act(true, true, false, false, false) == false;
+}
+
+test watchdog_and_backoff {
+    assert heartbeat_stale(500000, 100000) == true;
+    assert heartbeat_stale(300000, 100000) == false;
+    assert heartbeat_stale(100000, 200000) == false;
+    assert disk_ok(5) == false;
+    assert disk_ok(DISK_THRESHOLD_GIB) == true;
+    var delay_ms : u64 = RETRY_BASE_MS;
+    var i : u32 = 0;
+    while (i < MAX_RETRIES) {
+        delay_ms = delay_ms * 2;
+        if (delay_ms > RETRY_CAP_MS) { delay_ms = RETRY_CAP_MS; }
+        i = i + 1;
+    }
+    assert delay_ms == 16000; // 1000 -> 2000 -> 4000 -> 8000 -> 16000 (<= 60000 cap)
+}
+
+test breaker_and_exit_codes {
+    assert breaker_is_open(100, 200) == true;
+    assert breaker_is_open(200, 200) == false;
+    assert breaker_is_open(100, 0) == false;
+    assert breaker_should_open(1) == false;
+    assert breaker_should_open(BREAKER_FAILS) == true;
+    assert runner_exit_code(false, false) == EXIT_PASS;
+    assert runner_exit_code(true, false) == EXIT_FAIL;
+    assert runner_exit_code(false, true) == EXIT_BLOCKED;
+    assert runner_exit_code(true, true) == EXIT_FAIL;
+}
+
+test miniapp_smoke_contract {
+    assert miniapp_smoke_ok(500, true, 0, true, true) == true;
+    assert miniapp_smoke_ok(50, true, 0, true, true) == false;
+    assert miniapp_smoke_ok(500, false, 0, true, true) == false;
+    assert miniapp_smoke_ok(500, true, 1, true, true) == false;
+    assert miniapp_smoke_ok(500, true, 0, false, true) == false;
+    assert miniapp_smoke_ok(500, true, 0, true, false) == false;
 }
 
 // phi^2 + 1/phi^2 = 3 | TRINITY
